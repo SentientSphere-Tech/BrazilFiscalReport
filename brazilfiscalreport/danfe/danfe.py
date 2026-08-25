@@ -77,6 +77,8 @@ class Danfe(xFPDF):
         self.quantity_precision = config.decimal_config.quantity_precision
         self.invoice_display = config.invoice_display
         self.display_pis_cofins = config.display_pis_cofins
+        self.display_cbs_ibs = config.display_cbs_ibs
+        self.display_is = config.display_is
         self.infcpl_semicolon_newline = config.infcpl_semicolon_newline
         self.product_description_config = config.product_description_config
         self.watermark_cancelled = config.watermark_cancelled
@@ -1287,6 +1289,75 @@ class Danfe(xFPDF):
             )
         block_impostos.add_fields([fields_line1, fields_line2])
         block_impostos.render()
+
+        # [SST-Reforma] Bloco adicional CBS/IBS/IS conforme LC 214/2025
+        # Renderizado apenas quando display_cbs_ibs ou display_is for True.
+        # Fonte dos valores: <total><ISTot> e <total><IBSCBSTot> do XML NF-e 4.0.
+        # Alinhamento com a EFD Reinf: valores efetivamente destacados no XML.
+        if self.display_cbs_ibs or self.display_is:
+            # Parser flexível — Avalara e OCA podem colocar em locais diferentes.
+            # 1) Tenta <total>/<IBSCBSTot>  (padrão NT-2025)
+            # 2) Cai pra <total>/<vTotTribIBS_CBS_IS> (aliases mais antigos)
+            ibscbs_tot = self.totais.find(f"{URL}IBSCBSTot")
+            is_tot = self.totais.find(f"{URL}ISTot")
+
+            def _val(el, tag):
+                if el is None:
+                    return format_number("0", precision=2)
+                return format_number(extract_text(el, tag) or "0", precision=2)
+
+            v_bc_cbs = _val(ibscbs_tot, "vBCCBS") or _val(self.totais, "vBCCBS")
+            v_cbs = _val(ibscbs_tot, "vCBS") or _val(self.totais, "vCBS")
+            v_bc_ibs = _val(ibscbs_tot, "vBCIBS") or _val(self.totais, "vBCIBS")
+            v_ibs_uf = _val(ibscbs_tot, "vIBSUF") or _val(self.totais, "vIBSUF")
+            v_ibs_mun = _val(ibscbs_tot, "vIBSMun") or _val(self.totais, "vIBSMun")
+            v_ibs_total = _val(ibscbs_tot, "vIBS") or _val(self.totais, "vIBS")
+            v_is = _val(is_tot, "vIS") or _val(self.totais, "vIS")
+
+            block_reforma = DanfeBlock(
+                description="REFORMA TRIBUTÁRIA (LC 214/2025)",
+                rows_heights=(DEFAULT_FIELD_HEIGHT,),
+                pdf=self,
+            )
+
+            reforma_fields = []
+            if self.display_cbs_ibs:
+                reforma_fields.extend([
+                    BaseFieldInfo(
+                        w=27, description="BC CBS", content=v_bc_cbs, type="number",
+                    ),
+                    BaseFieldInfo(
+                        w=27, description="VALOR CBS", content=v_cbs, type="number",
+                    ),
+                    BaseFieldInfo(
+                        w=27, description="BC IBS", content=v_bc_ibs, type="number",
+                    ),
+                    BaseFieldInfo(
+                        w=27, description="IBS UF", content=v_ibs_uf, type="number",
+                    ),
+                    BaseFieldInfo(
+                        w=27, description="IBS MUN", content=v_ibs_mun, type="number",
+                    ),
+                    BaseFieldInfo(
+                        w=27, description="IBS TOTAL", content=v_ibs_total, type="number",
+                    ),
+                ])
+            if self.display_is:
+                reforma_fields.append(
+                    BaseFieldInfo(
+                        w=0, description="IS (SELETIVO)", content=v_is, type="number",
+                    )
+                )
+            elif reforma_fields:
+                # Sem IS, deixa o último campo com w=0 pra ocupar largura restante
+                last = reforma_fields[-1]
+                reforma_fields[-1] = BaseFieldInfo(
+                    w=0, description=last.description, content=last.content,
+                    type=last.type,
+                )
+            if reforma_fields:
+                block_reforma.add_fields([reforma_fields])
+                block_reforma.render()
 
     def _draw_shipping(self):
         block_transporte = DanfeBlock(
