@@ -1615,10 +1615,13 @@ class Danfe(xFPDF):
             )
 
     def _get_dest_end_text(self, ender):
-        logradouro = extract_text(ender, "xLgr")
-        numero = extract_text(ender, "nro")
-        complemento = extract_text(ender, "xCpl")
-        partes = [logradouro, numero]
+        # [SST-Reforma] extract_text pode retornar None quando a tag nao existe
+        # no XML (ex: Avatax nao envia <xLgr>/<nro> em cenarios especificos).
+        # Filtrar None e converter pra string para evitar TypeError no join.
+        logradouro = extract_text(ender, "xLgr") or ""
+        numero = extract_text(ender, "nro") or ""
+        complemento = extract_text(ender, "xCpl") or ""
+        partes = [p for p in (logradouro, numero) if p]
         if complemento:
             partes.append(complemento)
         dest_end = ", ".join(partes)
