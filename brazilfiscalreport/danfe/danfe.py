@@ -33,7 +33,7 @@ from .danfe_conf import (
 from .danfe_emit_info import DanfeEmitInfo
 from .danfe_ident_info import DanfeIdentInfo
 from .danfe_verification_msg import DanfeVerificationMsg
-from .models import BaseFieldInfo, ProductInfo
+from .models import BaseFieldInfo, ProductInfo, ProductInfoRTC
 
 tp_frete = {
     "0": "0 - Remetente",
@@ -47,6 +47,54 @@ tp_frete = {
 
 def extract_text(node: Element, tag: str) -> str:
     return get_tag_text(node, URL, tag)
+
+
+# [NT 2026.010] DANFE RTC (IBS/CBS/IS). Ativado por DanfeConfig.display_cbs_ibs.
+# Regra da NT (4.4): campo sem informacao no XML nao se preenche; e proibido
+# inferir. Por isso os helpers devolvem "" quando a tag nao existe.
+CRT_LABELS = {
+    "1": "1 - SIMPLES NACIONAL",
+    "2": "2 - SIMPLES NACIONAL - EXCESSO DE SUBLIMITE",
+    "3": "3 - REGIME NORMAL",
+    "4": "4 - SIMPLES NACIONAL - MEI",
+}
+
+
+def find_deep(node: Optional[Element], path: str) -> Optional[Element]:
+    """Procura um caminho de tags (separadas por '/') em qualquer profundidade."""
+    if node is None:
+        return None
+    ns = URL.replace(".//", "")
+    parts = [f"{ns}{p}" for p in path.split("/")]
+    return node.find(".//" + "/".join(parts))
+
+
+def deep_text(node: Optional[Element], path: str) -> str:
+    el = find_deep(node, path)
+    if el is None or el.text is None:
+        return ""
+    return el.text.strip()
+
+
+def fmt_or_empty(value: str, precision: int = 2, suffix: str = "") -> str:
+    if value == "":
+        return ""
+    number = format_number(value, precision)
+    return f"{number}{suffix}" if number else ""
+
+
+def rtc_rate(group: Optional[Element], rate_tag: str) -> str:
+    """Aliquota a imprimir: pAliqEfet quando ha gRed (NT 4.3), senao a vigente."""
+    if group is None:
+        return ""
+    g_red = group.find(f"{URL}gRed")
+    if g_red is not None:
+        return extract_text(g_red, "pAliqEfet") or ""
+    return extract_text(group, rate_tag) or ""
+
+
+def rtc_line(label: str, value: str) -> str:
+    return f"{label} {value}" if value else f"{label}"
 
 
 class Danfe(xFPDF):
@@ -397,6 +445,22 @@ class Danfe(xFPDF):
                 cst = extract_text(el_imp_ICMS, "CST")
             o_cst = orig + cst
 
+            if self.display_cbs_ibs:
+                products.append(
+                    self._get_product_info_rtc(
+                        _det,
+                        el_prod,
+                        el_imp_ICMS,
+                        el_imp_IPI,
+                        self._merge_product_description(x_prod, inf_ad_prod),
+                        o_cst,
+                        qty,
+                        unid,
+                        unit_price,
+                    )
+                )
+                continue
+
             product = ProductInfo(
                 code=extract_text(el_prod, "cProd"),
                 description=self._merge_product_description(x_prod, inf_ad_prod),
@@ -415,6 +479,87 @@ class Danfe(xFPDF):
             )
             products.append(product)
         return products
+
+    def _get_product_info_rtc(
+        self,
+        det,
+        el_prod,
+        el_icms,
+        el_ipi,
+        description,
+        o_cst,
+        qty,
+        unid,
+        unit_price,
+    ):
+        """[NT 2026.010 4.3] Linha do produto no leiaute RTC.
+
+        DESCRICAO + "[NCM ...] [cClassTrib ...]"; CST/CFOP; QTD/UN; bases em
+        4 linhas (ICMS, IBS/CBS, IS, IPI); aliquotas e valores em 3 linhas de
+        pares (ICMS/CBS, IBS UF/IPI, IBS MUN/IS). Campos sem tag ficam vazios.
+        """
+        ibscbs = det.find(f"{URL}IBSCBS")
+        g_ibscbs = find_deep(ibscbs, "gIBSCBS") if ibscbs is not None else None
+        g_ibs_uf = find_deep(g_ibscbs, "gIBSUF")
+        g_ibs_mun = find_deep(g_ibscbs, "gIBSMun")
+        g_cbs = find_deep(g_ibscbs, "gCBS")
+        imp_is = det.find(f"{URL}IS")
+
+        ncm = extract_text(el_prod, "NCM")
+        c_class_trib = deep_text(ibscbs, "cClassTrib")
+        tags = []
+        if ncm:
+            tags.append(f"[NCM {ncm}]")
+        if c_class_trib:
+            tags.append(f"[cClassTrib {c_class_trib}]")
+        if tags:
+            description = f"{description}\n{' '.join(tags)}"
+
+        cfop = extract_text(el_prod, "CFOP")
+        cst_cfop = f"CST {o_cst}\nCFOP {cfop}"
+        qty_un = f"{qty}\n{unid}" if unid else qty
+
+        def amount(node, tag):
+            return fmt_or_empty(extract_text(node, tag) if node is not None else "")
+
+        def rate(value):
+            return fmt_or_empty(value, 2, "%")
+
+        bases = "\n".join(
+            [
+                rtc_line("ICMS", amount(el_icms, "vBC")),
+                rtc_line("IBS/CBS", amount(g_ibscbs, "vBC")),
+                rtc_line("IS", amount(imp_is, "vBCIS")),
+                rtc_line("IPI", amount(el_ipi, "vBC")),
+            ]
+        )
+        p_icms = rate(extract_text(el_icms, "pICMS") if el_icms is not None else "")
+        p_ipi = rate(extract_text(el_ipi, "pIPI") if el_ipi is not None else "")
+        p_is = rate(extract_text(imp_is, "pIS") if imp_is is not None else "")
+        rates = "\n".join(
+            [
+                f"{rtc_line('ICMS', p_icms)} / {rtc_line('CBS', rate(rtc_rate(g_cbs, 'pCBS')))}",
+                f"{rtc_line('IBS UF', rate(rtc_rate(g_ibs_uf, 'pIBSUF')))} / {rtc_line('IPI', p_ipi)}",
+                f"{rtc_line('IBS MUN', rate(rtc_rate(g_ibs_mun, 'pIBSMun')))} / {rtc_line('IS', p_is)}",
+            ]
+        )
+        values = "\n".join(
+            [
+                f"{rtc_line('ICMS', amount(el_icms, 'vICMS'))} / {rtc_line('CBS', amount(g_cbs, 'vCBS'))}",
+                f"{rtc_line('IBS UF', amount(g_ibs_uf, 'vIBSUF'))} / {rtc_line('IPI', amount(el_ipi, 'vIPI'))}",
+                f"{rtc_line('IBS MUN', amount(g_ibs_mun, 'vIBSMun'))} / {rtc_line('IS', amount(imp_is, 'vIS'))}",
+            ]
+        )
+        return ProductInfoRTC(
+            description=description,
+            cst_cfop=cst_cfop,
+            qty_un=qty_un,
+            unit_price=unit_price,
+            total_price=format_number(extract_text(el_prod, "vProd"), 2),
+            bases=bases,
+            rates=rates,
+            values=values,
+        )
 
     def _get_additional_data_content(self):
         fisco = extract_text(self.inf_adic, "infAdFisco")
@@ -511,6 +656,12 @@ class Danfe(xFPDF):
                     addit_data = join_char.join(current_add_info_lines)
                     addit_data_next_pages = []
         return addit_data, addit_data_next_pages
+
+    def _product_col_widths_rtc(self) -> Tuple[Optional[float], ...]:
+        # descricao fica com o resto da largura (None)
+        if self.orientation == "L":
+            return (None, 16, 16, 16, 18, 34, 40, 52)
+        return (None, 13, 13, 14, 15, 27, 31, 41)
 
     def _product_col_widths(self, cst_width: float) -> Tuple[Optional[float], ...]:
         if self.default_font_factor is FontSize.SMALL.value:
@@ -835,6 +986,23 @@ class Danfe(xFPDF):
             pdf=self,
         )
         b_emit.add_field(f_emit_cnpj)
+        if self.display_cbs_ibs:
+            # [NT 2026.010 4.2] CRT (C21) e campo reservado do tipo de regime
+            # de apuracao do IBS/CBS (nao se imprime conteudo ate NT futura).
+            f_crt = DanfeBasicField(
+                w=b_emit.w / 2,
+                description="CÓDIGO DO REGIME TRIBUTÁRIO",
+                content=CRT_LABELS.get(self.crt, self.crt or ""),
+                pdf=self,
+            )
+            b_emit.add_field(f_crt)
+            f_tp_regime = DanfeBasicField(
+                w=b_emit.w - f_crt.w,
+                description="TIPO DE REGIME DE APURAÇÃO DO IBS E DA CBS",
+                content="",
+                pdf=self,
+            )
+            b_emit.add_field(f_tp_regime)
         b_emit.render()
 
     def _draw_recipient_sender(self):
@@ -1290,74 +1458,73 @@ class Danfe(xFPDF):
         block_impostos.add_fields([fields_line1, fields_line2])
         block_impostos.render()
 
-        # [SST-Reforma] Bloco adicional CBS/IBS/IS conforme LC 214/2025
-        # Renderizado apenas quando display_cbs_ibs ou display_is for True.
-        # Fonte dos valores: <total><ISTot> e <total><IBSCBSTot> do XML NF-e 4.0.
-        # Alinhamento com a EFD Reinf: valores efetivamente destacados no XML.
+        # [NT 2026.010 4.1] Bloco "TOTAL DO IBS / CBS / IS", logo a seguir ao
+        # bloco de totais do ICMS/IPI. Valores de <total>/<IBSCBSTot> e
+        # <total>/<ISTot>. Sem tag no XML, o campo fica vazio (NT 4.4: proibido
+        # inferir). Os monofasicos so aparecem quando o XML os traz (gMono).
         if self.display_cbs_ibs or self.display_is:
-            # Parser flexível — Avalara e OCA podem colocar em locais diferentes.
-            # 1) Tenta <total>/<IBSCBSTot>  (padrão NT-2025)
-            # 2) Cai pra <total>/<vTotTribIBS_CBS_IS> (aliases mais antigos)
-            ibscbs_tot = self.totais.find(f"{URL}IBSCBSTot")
-            is_tot = self.totais.find(f"{URL}ISTot")
+            ibscbs_tot = find_deep(self.totais, "IBSCBSTot")
+            is_tot = find_deep(self.totais, "ISTot")
 
-            def _val(el, tag):
-                if el is None:
-                    return format_number("0", precision=2)
-                return format_number(extract_text(el, tag) or "0", precision=2)
+            def _tot(node, path):
+                return fmt_or_empty(deep_text(node, path))
 
-            v_bc_cbs = _val(ibscbs_tot, "vBCCBS") or _val(self.totais, "vBCCBS")
-            v_cbs = _val(ibscbs_tot, "vCBS") or _val(self.totais, "vCBS")
-            v_bc_ibs = _val(ibscbs_tot, "vBCIBS") or _val(self.totais, "vBCIBS")
-            v_ibs_uf = _val(ibscbs_tot, "vIBSUF") or _val(self.totais, "vIBSUF")
-            v_ibs_mun = _val(ibscbs_tot, "vIBSMun") or _val(self.totais, "vIBSMun")
-            v_ibs_total = _val(ibscbs_tot, "vIBS") or _val(self.totais, "vIBS")
-            v_is = _val(is_tot, "vIS") or _val(self.totais, "vIS")
-
-            block_reforma = DanfeBlock(
-                description="REFORMA TRIBUTÁRIA (LC 214/2025)",
-                rows_heights=(DEFAULT_FIELD_HEIGHT,),
+            fields = []
+            if self.display_cbs_ibs:
+                fields.extend(
+                    [
+                        BaseFieldInfo(
+                            w=0,
+                            description="VALOR DA CBS",
+                            content=_tot(ibscbs_tot, "gCBS/vCBS"),
+                            type="number",
+                        ),
+                        BaseFieldInfo(
+                            w=0,
+                            description="VALOR DO IBS UF",
+                            content=_tot(ibscbs_tot, "gIBSUF/vIBSUF"),
+                            type="number",
+                        ),
+                        BaseFieldInfo(
+                            w=0,
+                            description="VALOR DO IBS MUNICÍPIO",
+                            content=_tot(ibscbs_tot, "gIBSMun/vIBSMun"),
+                            type="number",
+                        ),
+                    ]
+                )
+            fields.append(
+                BaseFieldInfo(
+                    w=0,
+                    description="VALOR DO IMPOSTO SELETIVO",
+                    content=_tot(is_tot, "vIS"),
+                    type="number",
+                )
+            )
+            mono_fields = []
+            g_mono = find_deep(ibscbs_tot, "gMono")
+            if self.display_cbs_ibs and g_mono is not None:
+                for tag, label in (
+                    ("vIBSMono", "VALOR DO IBS MONOFÁSICO"),
+                    ("vCBSMono", "VALOR DA CBS MONOFÁSICA"),
+                    ("vIBSMonoReten", "VALOR DO IBS MONOFÁSICO POR RETENÇÃO"),
+                    ("vCBSMonoReten", "VALOR DA CBS MONOFÁSICA POR RETENÇÃO"),
+                ):
+                    value = _tot(g_mono, tag)
+                    if value:
+                        mono_fields.append(
+                            BaseFieldInfo(
+                                w=0, description=label, content=value, type="number"
+                            )
+                        )
+            rows = [fields] + ([mono_fields] if mono_fields else [])
+            block_rtc = DanfeBlock(
+                description="TOTAL DO IBS / CBS / IS",
+                rows_heights=tuple(DEFAULT_FIELD_HEIGHT for _ in rows),
                 pdf=self,
             )
-
-            reforma_fields = []
-            if self.display_cbs_ibs:
-                reforma_fields.extend([
-                    BaseFieldInfo(
-                        w=27, description="BC CBS", content=v_bc_cbs, type="number",
-                    ),
-                    BaseFieldInfo(
-                        w=27, description="VALOR CBS", content=v_cbs, type="number",
-                    ),
-                    BaseFieldInfo(
-                        w=27, description="BC IBS", content=v_bc_ibs, type="number",
-                    ),
-                    BaseFieldInfo(
-                        w=27, description="IBS UF", content=v_ibs_uf, type="number",
-                    ),
-                    BaseFieldInfo(
-                        w=27, description="IBS MUN", content=v_ibs_mun, type="number",
-                    ),
-                    BaseFieldInfo(
-                        w=27, description="IBS TOTAL", content=v_ibs_total, type="number",
-                    ),
-                ])
-            if self.display_is:
-                reforma_fields.append(
-                    BaseFieldInfo(
-                        w=0, description="IS (SELETIVO)", content=v_is, type="number",
-                    )
-                )
-            elif reforma_fields:
-                # Sem IS, deixa o último campo com w=0 pra ocupar largura restante
-                last = reforma_fields[-1]
-                reforma_fields[-1] = BaseFieldInfo(
-                    w=0, description=last.description, content=last.content,
-                    type=last.type,
-                )
-            if reforma_fields:
-                block_reforma.add_fields([reforma_fields])
-                block_reforma.render()
+            block_rtc.add_fields(rows)
+            block_rtc.render()
 
     def _draw_shipping(self):
         block_transporte = DanfeBlock(
@@ -1471,6 +1638,21 @@ class Danfe(xFPDF):
         ]
         monetary_fields_index = [6, 7, 8, 9, 10, 11, 12, 13]
         col_widths = self._product_col_widths(cst_width)
+        if self.display_cbs_ibs:
+            # [NT 2026.010 4.3] colunas do leiaute RTC (sem coluna de codigo;
+            # NCM e cClassTrib por baixo da descricao).
+            colunas = [
+                "DESCRIÇÃO DO PRODUTO / SERVIÇO",
+                "CST / CFOP",
+                "QTD / UN",
+                "VLR UNIT",
+                "VLR TOTAL",
+                "BASES DE CÁLCULO",
+                "ALÍQUOTAS",
+                "VALOR DOS TRIBUTOS",
+            ]
+            monetary_fields_index = [3, 4]
+            col_widths = self._product_col_widths_rtc()
         defined_width = sum(filter(None, col_widths))
         none_width = self.edw - defined_width
         fixed_col_widths = tuple(w if w is not None else none_width for w in col_widths)
